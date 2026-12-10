@@ -141,6 +141,8 @@ int ThreadPool_init(Thread_Pool *tp, uint8_t threads, uint32_t queueSize) {
 }
 
 int ThreadPool_start(Thread_Pool *tp) {
+    assert(tp->length <= THREADS_LIMIT);
+
     for (size_t i = 0; i < tp->length; ++i) {
         tp->items[i].queue = &tp->queue;
         tp->items[i].done = &tp->done;
