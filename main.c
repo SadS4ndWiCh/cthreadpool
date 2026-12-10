@@ -1,43 +1,65 @@
 #define _GNU_SOURCE
 
 #include <stdio.h>
+#include <stdint.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
 #include <pthread.h>
 #include <sys/types.h>
 
+// More than that, GET SOME HELP
+#define THREADS_LIMIT 64
+
 typedef struct {
-    void **items;
+    void (*fn)(void*);
+    void *data;
+} Thread_Task;
+
+typedef struct {
+    Thread_Task *items;
     size_t head;
     size_t tail;
     size_t count;
     size_t capacity;
-    pthread_mutex_t mu;
+    pthread_mutex_t mut;
 } Thread_Queue;
 
 typedef struct {
-    void (*worker)(void*);
     Thread_Queue *queue;
     int *done;
-} Thread_Arg;
+    pthread_t id;
+} Thread;
 
 typedef struct {
-    pthread_t *items;
+    Thread *items;
+    Thread_Queue queue;
     size_t length;
     int done;
-    void (*worker)(void*);
-    Thread_Queue queue;
 } Thread_Pool;
 
-int ThreadQueue_init(Thread_Queue *queue) {
-    queue->items = malloc(sizeof(void*) * queue->capacity);
+int ThreadQueue_init(Thread_Queue *queue, uint32_t capacity);
+void ThreadQueue_push(Thread_Queue *queue, Thread_Task task);
+Thread_Task ThreadQueue_pop(Thread_Queue *queue);
+void ThreadQueue_free(Thread_Queue *queue);
+
+void *ThreadPool__handler(void *arg);
+int ThreadPool_init(Thread_Pool *tp, uint8_t threads, uint32_t queueSize);
+int ThreadPool_start(Thread_Pool *tp);
+int ThreadPool_join(Thread_Pool tp);
+void ThreadPool_done(Thread_Pool *tp);
+void ThreadPool_free(Thread_Pool *tp);
+
+int ThreadQueue_init(Thread_Queue *queue, uint32_t capacity) {
+    queue->capacity = capacity;
+    queue->items = malloc(sizeof(Thread_Task) * queue->capacity);
     if (queue->items == NULL) {
         fprintf(stderr, "error: failed to alloc queue\n");
         return 1;
     }
 
-    if (pthread_mutex_init(&queue->mu, NULL) != 0) {
+    if (pthread_mutex_init(&queue->mut, NULL) != 0) {
         fprintf(stderr, "error: failed to init queue mutex\n");
         return 1;
     }
@@ -45,58 +67,81 @@ int ThreadQueue_init(Thread_Queue *queue) {
     return 0;
 }
 
-void ThreadQueue_push(Thread_Queue *queue, void *data) {
-    pthread_mutex_lock(&queue->mu);
+void ThreadQueue_push(Thread_Queue *queue, Thread_Task task) {
+    pthread_mutex_lock(&queue->mut);
     if (queue->count < queue->capacity) {
-        queue->items[queue->tail] = data;
+        queue->items[queue->tail] = task;
         queue->tail = (queue->tail + 1) % queue->capacity;
         queue->count++;
     }
-    pthread_mutex_unlock(&queue->mu);
+    pthread_mutex_unlock(&queue->mut);
 }
 
-void* ThreadQueue_pop(Thread_Queue *queue) {
-    void *data = NULL;
-    pthread_mutex_lock(&queue->mu);
+Thread_Task ThreadQueue_pop(Thread_Queue *queue) {
+    Thread_Task task = {0};
+
+    pthread_mutex_lock(&queue->mut);
     if (queue->count > 0) {
-        data = queue->items[queue->head];
+        task = queue->items[queue->head];
         queue->head = (queue->head + 1) % queue->capacity;
         queue->count--;
     }
-    pthread_mutex_unlock(&queue->mu);
-    return data;
+    pthread_mutex_unlock(&queue->mut);
+
+    return task;
+}
+
+void ThreadQueue_free(Thread_Queue *queue) {
+    if (queue->items != NULL) {
+        free(queue->items);
+        queue->items = NULL;
+    }
 }
 
 void *ThreadPool__handler(void *arg) {
-    Thread_Arg *targ = (Thread_Arg*) arg;
+    Thread *t = (Thread*) arg;
 
     while (1) {
-        if (*targ->done) break;
+        if (*t->done) break;
 
-        void *data = ThreadQueue_pop(targ->queue);
-        if (data != NULL) targ->worker(data);
+        Thread_Task task = ThreadQueue_pop(t->queue);
+        if (task.data != NULL) task.fn(task.data);
         sleep(1);
     }
 
-    free(arg);
     return NULL;
 }
 
-int ThreadPool_init(Thread_Pool *tp) {
-    tp->items = malloc(sizeof(pthread_t) * tp->length);
+int ThreadPool_init(Thread_Pool *tp, uint8_t threads, uint32_t queueSize) {
+    assert(threads <= THREADS_LIMIT);
+
+    tp->length = threads;
+    tp->items = malloc(sizeof(Thread) * tp->length);
     if (tp->items == NULL) {
         fprintf(stderr, "error: failed to alloc thread pool\n");
         return 1;
     }
+    memset(tp->items, 0, sizeof(Thread) * tp->length);
+
+    if (ThreadQueue_init(&tp->queue, queueSize) != 0) {
+        fprintf(stderr, "error: failed to init queue\n");
+        return 1;
+    }
 
     for (size_t i = 0; i < tp->length; ++i) {
-        Thread_Arg *arg = malloc(sizeof(*arg));
-        memset(arg, 0, sizeof(*arg));
-        arg->worker = tp->worker;
-        arg->queue = &tp->queue;
-        arg->done = &tp->done;
+        tp->items[i].queue = &tp->queue;
+        tp->items[i].done = &tp->done;
+    }
 
-        if (pthread_create(&tp->items[i], NULL, ThreadPool__handler, arg) != 0) {
+    return 0;
+}
+
+int ThreadPool_start(Thread_Pool *tp) {
+    for (size_t i = 0; i < tp->length; ++i) {
+        tp->items[i].queue = &tp->queue;
+        tp->items[i].done = &tp->done;
+
+        if (pthread_create(&tp->items[i].id, NULL, ThreadPool__handler, &tp->items[i]) != 0) {
             goto failed;
         }
     }
@@ -105,15 +150,14 @@ int ThreadPool_init(Thread_Pool *tp) {
 
 failed:
     for (size_t i = 0; i < tp->length; ++i) {
-        pthread_cancel(tp->items[i]);
+        pthread_cancel(tp->items[i].id);
     }
-
     return 1;
 }
 
 int ThreadPool_join(Thread_Pool tp) {
     for (size_t i = 0; i < tp.length; ++i) {
-        if (pthread_join(tp.items[i], NULL) != 0) {
+        if (pthread_join(tp.items[i].id, NULL) != 0) {
             goto failed;
         }
 
@@ -124,7 +168,7 @@ int ThreadPool_join(Thread_Pool tp) {
 
 failed:
     for (size_t i = 0; i < tp.length; ++i) {
-        pthread_cancel(tp.items[i]);
+        pthread_cancel(tp.items[i].id);
     }
     
     return 1;
@@ -134,41 +178,49 @@ void ThreadPool_done(Thread_Pool *tp) {
     tp->done = 1;
 }
 
-void worker(void *data) {
-    int value = *(int*) data;
-
-    int a = 1;
-    int b = 1;
-
-    for (int i = 0; i < value; ++i) {
-        int c = a;
-        a += b;
-        b = c;
+void ThreadPool_free(Thread_Pool *tp) {
+    if (tp->items != NULL) {
+        free(tp->items);
+        tp->items = NULL;
     }
 
-    printf("[FIBONNACI WORKER]: Fib(%d) = %d\n", value, b);
+    ThreadQueue_free(&tp->queue);
+}
+
+void fibonnaci(void *data) {
+    int value = *(int*) data;
+
+    uint64_t a = 0;
+    uint64_t b = 1;
+
+    for (int i = 0; i < value; ++i) {
+        a = (a + b) ^ b;
+        b = a ^ b;
+        a = a ^ b;
+    }
+
+    printf("[FIBONNACI WORKER]: Fib(%d) = %ld\n", value, a);
     free(data);
 }
 
 int main(void) {
     Thread_Pool tp = {0};
-    tp.worker = worker;
-    tp.length = 4;
-    tp.queue.capacity = 20;
-
-    if (ThreadQueue_init(&tp.queue) != 0) {
-        fprintf(stderr, "error: failed to init queue\n");
+    if (ThreadPool_init(&tp, 4, 100) != 0) {
+        fprintf(stderr, "error: failed to init thread pool\n");
         return 1;
     }
 
-    for (size_t i = 0; i < 20; ++i) {
-        int *data = malloc(sizeof(int));
-        *data = i;
-        ThreadQueue_push(&tp.queue, data);
+    for (size_t i = 0; i < 10; ++i) {
+        Thread_Task task = {0};
+        task.fn = fibonnaci;
+        task.data = malloc(sizeof(int));
+        *((int*) task.data) = i;
+
+        ThreadQueue_push(&tp.queue, task);
     }
 
-    if (ThreadPool_init(&tp) != 0) {
-        fprintf(stderr, "error: failed to init thread pool\n");
+    if (ThreadPool_start(&tp) != 0) {
+        fprintf(stderr, "error: failed to start workers\n");
         return 1;
     }
 
@@ -183,6 +235,8 @@ int main(void) {
         fprintf(stderr, "error: failed to wait threads finish\n");
         return 1;
     }
+
+    ThreadPool_free(&tp);
 
     return 0;
 }
