@@ -12,6 +12,7 @@ int main(int argc, char **argv) {
     nob_cmd_append(&cmd, "cc");
     nob_cmd_append(&cmd, "-Wall", "-Wextra", "-ggdb");
     nob_cmd_append(&cmd, "main.c");
+    nob_cmd_append(&cmd, "-lcurl");
     nob_cmd_append(&cmd, "-o", BUILD_DIR"/thread");
 
     if (!nob_cmd_run(&cmd)) return 1;

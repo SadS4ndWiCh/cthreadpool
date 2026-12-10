@@ -1,3 +1,6 @@
+#define HTTP_IMPLEMENTATION
+#include "http.h"
+
 #define THREADPOOL_IMPLEMENTATION
 #include "threadpool.h"
 
@@ -17,7 +20,28 @@ void fibonnaci(void *data) {
     free(data);
 }
 
+typedef struct {
+    char *url;
+} ScrapperData;
+
+void scrapper(void *data) {
+    ScrapperData *scrapperData = (ScrapperData*) data;
+
+    HTTPRequest req = {0};
+    req.url = scrapperData->url;
+    req.bodyBytes = 512;
+
+    HTTPResponse res = HTTP_request(req);
+    printf("Content: %s\n", res.body.items);
+    printf("Length: %ld\n", res.body.count);
+
+    free(res.body.items);
+    free(data);
+}
+
 int main(void) {
+    HTTP_init();
+
     Thread_Pool tp = {0};
     if (ThreadPool_init(&tp, 4, 100) != 0) {
         fprintf(stderr, "error: failed to init thread pool\n");
@@ -30,6 +54,22 @@ int main(void) {
         task.data = malloc(sizeof(int));
         *((int*) task.data) = i;
 
+        ThreadQueue_push(&tp.queue, task);
+    }
+
+    for (size_t i = 0; i < 5; ++i) {
+        ScrapperData scrapperData = {0};
+        scrapperData.url = "https://dog.ceo/api/breeds/image/random";
+
+        Thread_Task task = {0};
+        task.fn = scrapper;
+        task.data = malloc(sizeof(ScrapperData));
+        if (task.data == NULL) {
+            fprintf(stderr, "error: failed to alloc scrapper data\n");
+            continue;
+        }
+
+        *((ScrapperData*) task.data) = scrapperData;
         ThreadQueue_push(&tp.queue, task);
     }
 
@@ -51,6 +91,8 @@ int main(void) {
     }
 
     ThreadPool_free(&tp);
+
+    HTTP_free();
 
     return 0;
 }
